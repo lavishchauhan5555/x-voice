@@ -626,7 +626,7 @@ def load_dataset_gp(
     print("Loading dataset ...")
 
     if dataset_type == "CustomDataset":
-        rel_data_path = str(os.getcwd().joinpath(f"./data/{dataset_name}_{tokenizer}_gp"))
+        rel_data_path = os.path.join(os.getcwd(), "data", f"{dataset_name}_{tokenizer}_gp")
         if audio_type == "raw":
             try:
                 train_dataset = load_from_disk(f"{rel_data_path}/raw")

@@ -196,6 +196,36 @@ def str_to_list_ipa_all(ipa_string: str, tokenizer, language_id=None) -> List[st
         print(f"{tokenizer} is not a supported  version of ipa.")
     return fields
 
+
+_TOKEN_SEGMENT_CACHE = {}
+_LOGGED_OOV_CHARACTERS = set()
+
+
+def _split_token_to_characters(token, vocab_char_map, unk_idx):
+    """Map an OOV chunk to character IDs without guessing multi-char phones."""
+    if token in vocab_char_map:
+        return [vocab_char_map[token]]
+    if not token:
+        return []
+
+    cache_key = id(vocab_char_map)
+    cached = _TOKEN_SEGMENT_CACHE.get(cache_key)
+    if cached is None or cached[0] is not vocab_char_map:
+        cached = (vocab_char_map, {})
+        _TOKEN_SEGMENT_CACHE[cache_key] = cached
+    if token in cached[1]:
+        return list(cached[1][token])
+
+    result = []
+    for character in token:
+        token_id = vocab_char_map.get(character, unk_idx)
+        if token_id == unk_idx and character not in _LOGGED_OOV_CHARACTERS:
+            print(f"Character {character!r} is not in the vocabulary; using the unknown row")
+            _LOGGED_OOV_CHARACTERS.add(character)
+        result.append(token_id)
+    cached[1][token] = tuple(result)
+    return result
+
 def list_str_to_idx_ipa(
     text: list[str],
     vocab_char_map: dict[str, int],
@@ -214,9 +244,10 @@ def list_str_to_idx_ipa(
             indices=[]
             for token in fields:
                 idx = vocab_char_map.get(token, unk_idx)
-                if idx == unk_idx and token != "…":
-                    token_indices = [vocab_char_map.get(t, unk_idx) for t in token]
-                    indices.extend(token_indices)
+                if idx == unk_idx and token == "…":
+                    indices.append(unk_idx)
+                elif idx == unk_idx:
+                    indices.extend(_split_token_to_characters(token, vocab_char_map, unk_idx))
                 else:
                     indices.append(idx) 
             # indices = [vocab_char_map.get(token, unk_idx) for token in fields]
@@ -243,9 +274,10 @@ def list_list_to_idx(
             indices=[]
             for token in ipa_list:
                 idx = vocab_char_map.get(token, unk_idx)
-                if idx == unk_idx and token != "…":
-                    token_indices = [vocab_char_map.get(t, unk_idx) for t in token]
-                    indices.extend(token_indices)
+                if idx == unk_idx and token == "…":
+                    indices.append(unk_idx)
+                elif idx == unk_idx:
+                    indices.extend(_split_token_to_characters(token, vocab_char_map, unk_idx))
                 else:
                     indices.append(idx) 
             batch_indices.append(torch.tensor(indices, dtype=torch.long))

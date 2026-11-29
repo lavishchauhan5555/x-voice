@@ -39,6 +39,15 @@ but does not define new tokenization rules: `custom` currently uses the IPA v6
 text splitting rules. Update `model.arch.languages` to cover all `language_id`
 values.
 
+When an IPA v6 chunk exactly matches a vocabulary entry, its pretrained ID is
+preserved. Otherwise, the ID converter falls back to individual character IDs;
+it does not guess multi-character vocabulary matches inside an OOV chunk.
+Characters absent from the vocabulary use the unknown row and are logged once.
+This fallback limits vocabulary growth, but it does not perform G2P: for
+accurate pronunciation, convert ordinary spelling into language-appropriate
+IPA/phoneme sequences before training and use the same preprocessing at
+inference.
+
 For new languages, keep every language in the pretrained checkpoint in the
 same order in `model.arch.languages`, then append the new `language_id` values.
 Set `ckpts.pretrained_languages` to the checkpoint's original language list
