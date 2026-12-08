@@ -25,6 +25,67 @@ pip install -e .[eval]
 2. English ASR Model: [Faster-Whisper](https://huggingface.co/Systran/faster-whisper-large-v3)
 3. WavLM Model: Download from [Google Drive](https://drive.google.com/file/d/1-aE1NfzpRCLxA4GUxX9ITI3F9LlbtEGP/view).
 
+## CER/WER on the six X-Voice fine-tuning languages
+
+The standalone [`eval_indic_asr.py`](eval_indic_asr.py) script scores the
+generated audio against reference text with CER and WER. It accepts CSV or
+JSONL manifests with `gen_wav`, `text`, and `lang` columns. Language IDs may be
+the X-Voice codes `bd`, `mn`, `st`, `ck`, `gr`, and `ng`, or the language names
+Bodo (also accepted as `Bolo`), Manipuri, Santali, Chakma, Garo, and Nagamese.
+
+Saaras v4 (Sarvam) and AI4Bharat IndicConformer cover Bodo, Manipuri, and
+Santali. The AI4Bharat models are language-specific. SraVaani supports all six
+languages and is used for Chakma, Garo, and Nagamese. Results from unsupported
+backend/language combinations are marked `unsupported`, rather than scored as
+if the transcript were valid.
+
+Install the base evaluation dependencies and Sarvam SDK:
+
+```bash
+pip install -e ".[eval]"
+```
+
+For Sarvam, set `SARVAM_API_SUBSCRIPTION_KEY`. Sarvam transcribes audio through
+its hosted API; do not send recordings there unless your data-use requirements
+permit it. For SraVaani, request access to
+[ARTPARK-IISc/SraVaani-1.0](https://huggingface.co/ARTPARK-IISc/SraVaani-1.0),
+accept its Hugging Face conditions, and set `HF_TOKEN`. It uses
+`trust_remote_code=True`.
+
+AI4Bharat inference uses its NeMo implementation, not a Transformers ASR
+pipeline. Follow the setup instructions in the
+[AI4Bharat IndicConformerASR repository](https://github.com/AI4Bharat/IndicConformerASR)
+and install the `nemo-v2` branch. NeMo has a substantial dependency stack; a
+separate environment may be preferable to the X-Voice environment.
+
+Example manifest:
+
+```csv
+utt_id,gen_wav,text,lang
+utt001,generated/bd/utt001.wav,REFERENCE TRANSCRIPT,bd
+utt002,generated/ck/utt002.wav,REFERENCE TRANSCRIPT,ck
+```
+
+Use the original human-readable transcript in `text` (in the script/language
+you expect ASR to produce), not the IPA/phoneme representation used as a TTS
+training input. CER/WER normalization lowercases and removes punctuation and
+symbols but does not transliterate between scripts.
+
+Run all three backends:
+
+```bash
+python src/x_voice/eval/eval_indic_asr.py \
+  --manifest path/to/manifest.csv \
+  --output-dir eval_indic_asr
+```
+
+To run only SraVaani, use `--asr-backends sravaani`. Select any comma-separated
+subset of `sarvam`, `ai4bharat`, and `sravaani`. The script saves utterance
+transcripts and per-utterance scores to `asr_predictions.csv`, plus mean
+per-utterance CER/WER by language and backend to `asr_summary.json`. Compare
+systems on the same supported language subset; the reported means are not
+directly comparable when their scored utterance counts differ.
+
 ## On LEMAS / X-Voice testset
 > [!NOTE]  
 > ASR model will be automatically downloaded.
