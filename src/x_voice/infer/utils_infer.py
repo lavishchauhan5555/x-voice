@@ -933,14 +933,15 @@ def get_ipa_tokenizer_cache(tokenizer_name, with_stress):
     tokenizer_class_map = {
         "ipa_v3": PhonemizeTextTokenizerV3,
         "ipa_v6": PhonemizeTextTokenizerV6,
+        # Custom vocabularies use the same IPA v6 phonemization and splitting
+        # path; only the token-to-ID vocabulary comes from the custom file.
+        "custom": PhonemizeTextTokenizerV6,
     }
     cache = {}
 
     def get_tokenizer_for_lang(lang):
-        if not tokenizer_name.startswith("ipa"):
-            return None
         if tokenizer_name not in tokenizer_class_map:
-            raise ValueError(f"Unsupported IPA tokenizer: {tokenizer_name}")
+            return None
         if lang not in cache:
             cache[lang] = tokenizer_class_map[tokenizer_name](
                 language=get_ipa_id(lang),
@@ -1003,7 +1004,7 @@ def translate_text_nllb(text, src_lang, tgt_lang, device_name=device, show_info=
 def prepare_text_tokens(text, tokenizer_name, lang, ipa_tokenizer_getter):
     if tokenizer_name == "pinyin":
         return convert_char_to_pinyin([text], polyphone=True)[0]
-    if tokenizer_name.startswith("ipa"):
+    if tokenizer_name.startswith("ipa") or tokenizer_name == "custom":
         ipa_tokenizer = ipa_tokenizer_getter(lang)
         ipa_text = ipa_tokenizer(text)
         return str_to_list_ipa_all(ipa_text, tokenizer_name, lang)

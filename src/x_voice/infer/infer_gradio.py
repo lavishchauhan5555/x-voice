@@ -1,5 +1,6 @@
 import argparse
 import logging
+import os
 import re
 import tempfile
 import warnings
@@ -57,6 +58,7 @@ from x_voice.infer.utils_infer import (
     normalize_lang_code,
     normalize_text_for_lang,
     preprocess_ref_audio_text,
+    XVOICE_TO_NLLB,
     translate_text_nllb,
 )
 
@@ -85,17 +87,23 @@ DOMINANT_LANG_AUTO = "Auto Detect"
 APP_MODE_CLONE = "Zero-Shot Voice Cloning"
 APP_MODE_TRANSLATE_CLONE = "Translate & Clone"
 
-HF_REPO_ID = "XRXRX/X-Voice"
-STAGE1_CKPT = "XVoice_Base_Stage1/model_600000.safetensors"
+CUSTOM_MODEL = bool(os.environ.get("XVOICE_MODEL_REPO_ID") or os.environ.get("XVOICE_CONFIG_FILE"))
+STAGE1_ONLY = CUSTOM_MODEL or os.environ.get("XVOICE_STAGE1_ONLY", "").lower() in {"1", "true", "yes"}
+DEFAULT_TEXT_MODE = TEXT_MODE_CODESWITCH if CUSTOM_MODEL else TEXT_MODE_AUTO
+DEFAULT_CODE_SWITCH_SEGMENTS = 1 if CUSTOM_MODEL else 3
+HF_REPO_ID = os.environ.get("XVOICE_MODEL_REPO_ID") or "XRXRX/X-Voice"
+STAGE1_CKPT = os.environ.get("XVOICE_CHECKPOINT_FILE") or "XVoice_Base_Stage1/model_600000.safetensors"
 STAGE2_CKPT = "XVoice_Base_Stage2/model_70000.safetensors"
 SRP_CKPT = "SpeedPredictor/model_28000.safetensors"
-VOCAB_FILE = "XVoice_Base_Stage1/vocab.txt"
+VOCAB_FILE = os.environ.get("XVOICE_VOCAB_FILE") or "XVoice_Base_Stage1/vocab.txt"
+STAGE1_CONFIG_FILE = os.environ.get("XVOICE_CONFIG_FILE", "")
 
 STAGE1_CFG = str(files("x_voice").joinpath("configs/XVoice_Base_Stage1.yaml"))
 STAGE2_CFG = str(files("x_voice").joinpath("configs/XVoice_Base_Stage2.yaml"))
 SRP_CFG = str(files("rate_pred").joinpath("configs/SpeedPredict_Multilingual.yaml"))
 EXAMPLE_REF_EN = str(files("x_voice").joinpath("infer/examples/gradio_sample/ref_en.wav"))
 EXAMPLE_REF_ZH = str(files("x_voice").joinpath("infer/examples/gradio_sample/ref_zh.wav"))
+EXAMPLE_PROMPTS_AVAILABLE = os.path.isfile(EXAMPLE_REF_EN) and os.path.isfile(EXAMPLE_REF_ZH)
 
 VOCODER_NAME = "vocos"
 TARGET_RMS = 0.1
@@ -109,12 +117,16 @@ SWAY_SAMPLING_COEF = -1.0
 SPEED = 1.0
 FIX_DURATION = None
 REVERSE = False
-NORMALIZE_TEXT = True
+NORMALIZE_TEXT = os.environ.get("XVOICE_NORMALIZE_TEXT", "false" if CUSTOM_MODEL else "true").lower() in {
+    "1",
+    "true",
+    "yes",
+}
 DENOISE_REF = True
 LOUDNESS_NORM = True
 POST_PROCESSING = True
 MAX_CODE_SWITCH_SEGMENTS = 10
-LANGUAGE_OPTIONS = [
+BASE_LANGUAGE_OPTIONS = [
     ("Bulgarian", "bg"),
     ("Czech", "cs"),
     ("Danish", "da"),
@@ -146,10 +158,41 @@ LANGUAGE_OPTIONS = [
     ("Vietnamese", "vi"),
     ("Mandarin", "zh"),
 ]
+
+EXTRA_LANGUAGE_NAMES = {
+    "bd": "Bodo",
+    "mn": "Manipuri",
+    "st": "Santali",
+    "ck": "Chakma",
+    "gr": "Garo",
+    "ng": "Nagamese",
+}
+_extra_language_codes = os.environ.get(
+    "XVOICE_LANGUAGES",
+    "bd,mn,st,ck,gr,ng" if CUSTOM_MODEL else "",
+)
+LANGUAGE_OPTIONS = list(BASE_LANGUAGE_OPTIONS)
+_known_language_codes = {code for _, code in LANGUAGE_OPTIONS}
+for _language_code in (code.strip().lower() for code in _extra_language_codes.split(",")):
+    if not _language_code:
+        continue
+    if len(_language_code) not in (2, 3) or not _language_code.isascii() or not _language_code.isalpha():
+        raise ValueError(f"Invalid language code in XVOICE_LANGUAGES: {_language_code!r}")
+    if _language_code not in _known_language_codes:
+        LANGUAGE_OPTIONS.append(
+            (EXTRA_LANGUAGE_NAMES.get(_language_code, _language_code), _language_code)
+        )
+        _known_language_codes.add(_language_code)
+
 LANGUAGE_CHOICES = [f"{name}({code})" for name, code in LANGUAGE_OPTIONS]
 DOMINANT_LANGUAGE_CHOICES = [DOMINANT_LANG_AUTO] + LANGUAGE_CHOICES
 LANGUAGE_CODES = {code for _, code in LANGUAGE_OPTIONS}
 LANGUAGE_LABEL_BY_CODE = {code: f"{name}({code})" for name, code in LANGUAGE_OPTIONS}
+TRANSLATION_LANGUAGE_OPTIONS = [
+    (name, code) for name, code in LANGUAGE_OPTIONS if code in XVOICE_TO_NLLB
+]
+TRANSLATION_LANGUAGE_CHOICES = [f"{name}({code})" for name, code in TRANSLATION_LANGUAGE_OPTIONS]
+TRANSLATION_DOMINANT_LANGUAGE_CHOICES = [DOMINANT_LANG_AUTO] + TRANSLATION_LANGUAGE_CHOICES
 CODE_SWITCH_SAMPLE = [
     ("English(en)", "I was planning to go out for dinner, but"),
     ("Mandarin(zh)", "外面好像快下雨了."),
@@ -179,7 +222,11 @@ def save_translate_audio_result(sample_rate, waveform, lang):
 
 
 def download_default_file(filename):
-    return hf_hub_download(repo_id=HF_REPO_ID, filename=filename)
+    return hf_hub_download(
+        repo_id=HF_REPO_ID,
+        filename=filename,
+        token=os.environ.get("HF_TOKEN") or None,
+    )
 
 
 def load_model_runtime(model_cfg_file, ckpt_filename, vocab_file, sft=False):
@@ -241,7 +288,15 @@ def get_stage1_runtime(show_info=gr.Info):
     global stage1_ema_model, stage1_runtime
     if stage1_runtime is None:
         show_info("Loading X-Voice Stage1 model...")
-        stage1_runtime = load_model_runtime(STAGE1_CFG, STAGE1_CKPT, VOCAB_FILE, sft=False)
+        model_cfg_file = (
+            download_default_file(STAGE1_CONFIG_FILE) if STAGE1_CONFIG_FILE else STAGE1_CFG
+        )
+        stage1_runtime = load_model_runtime(
+            model_cfg_file,
+            STAGE1_CKPT,
+            VOCAB_FILE,
+            sft=False,
+        )
         stage1_ema_model = stage1_runtime["model"]
     return stage1_runtime
 
@@ -294,7 +349,7 @@ def parse_language_choice(language_choice):
     lang = match.group(1) if match else value.lower()
     lang = normalize_lang_code(lang)
     if lang not in LANGUAGE_CODES:
-        raise ValueError(f"Unsupported language '{value}'. Please use one of the 30 supported language codes.")
+        raise ValueError(f"Unsupported language '{value}'. Choose a language enabled for this demo.")
     return lang
 
 
@@ -371,6 +426,10 @@ def infer(ref_audio, ref_text, text_mode, gen_text, model_choice, dominant_langu
 
     if text_mode != TEXT_MODE_CODESWITCH and (not gen_text or not gen_text.strip()):
         gr.Warning("Please enter text to generate.")
+        return gr.update(), ref_text
+
+    if STAGE1_ONLY and model_choice != STAGE1_MODEL:
+        gr.Warning("This Space is configured for the fine-tuned Stage 1 model only.")
         return gr.update(), ref_text
 
     torch.manual_seed(np.random.randint(0, 2**31 - 1))
@@ -675,7 +734,7 @@ def select_all_target_languages(ref_language_choice):
     return gr.update(
         value=[
             language_choice
-            for language_choice in LANGUAGE_CHOICES
+            for language_choice in TRANSLATION_LANGUAGE_CHOICES
             if parse_language_choice(language_choice) != ref_lang
         ]
     )
@@ -770,23 +829,33 @@ BUTTON_CSS = """
 """
 
 
-with gr.Blocks(css=BUTTON_CSS) as app:
-    gr.Markdown(
-        """
+if STAGE1_ONLY:
+    DEMO_DESCRIPTION = """
+# X-Voice Fine-Tuned Model Demo
+
+Clone a reference voice with the fine-tuned Stage 1 model. Use a reference
+transcript in a supported language. Select Manual Code-Switch and choose the
+fine-tuned output language for each segment.
+"""
+else:
+    DEMO_DESCRIPTION = """
 # X-Voice Online Demo
 
 Clone a reference voice and generate natural speech from text in any of 30 supported languages.
 
 Stage 1 requires the reference voice to be in one of the 30 supported languages, while Stage 2 can use a reference voice in any language.
 """
-    )
+
+
+with gr.Blocks(css=BUTTON_CSS) as app:
+    gr.Markdown(DEMO_DESCRIPTION)
 
     with gr.Tabs():
         with gr.Tab(APP_MODE_CLONE):
             with gr.Row():
                 with gr.Column(scale=1):
                     choose_model = gr.Radio(
-                        choices=[STAGE1_MODEL, STAGE2_MODEL],
+                        choices=[STAGE1_MODEL] if STAGE1_ONLY else [STAGE1_MODEL, STAGE2_MODEL],
                         label="Choose Model",
                         value=STAGE1_MODEL,
                     )
@@ -799,13 +868,13 @@ Stage 1 requires the reference voice to be in one of the 30 supported languages,
                     text_mode_input = gr.Radio(
                         choices=[TEXT_MODE_AUTO, TEXT_MODE_CODESWITCH],
                         label="Text to Generate",
-                        value=TEXT_MODE_AUTO,
+                        value=DEFAULT_TEXT_MODE,
                     )
-                    gen_text_input = gr.Textbox(label="Text", lines=1)
-                    code_switch_count = gr.State(3)
+                    gen_text_input = gr.Textbox(label="Text", lines=1, visible=not CUSTOM_MODEL)
+                    code_switch_count = gr.State(DEFAULT_CODE_SWITCH_SEGMENTS)
                     code_switch_rows = []
                     code_switch_inputs = []
-                    with gr.Column(visible=False) as code_switch_panel:
+                    with gr.Column(visible=CUSTOM_MODEL) as code_switch_panel:
                         dominant_language_input = gr.Dropdown(
                             choices=DOMINANT_LANGUAGE_CHOICES,
                             value=DOMINANT_LANG_AUTO,
@@ -813,7 +882,7 @@ Stage 1 requires the reference voice to be in one of the 30 supported languages,
                             label="Dominant Language Style",
                         )
                         for idx in range(MAX_CODE_SWITCH_SEGMENTS):
-                            with gr.Row(visible=idx < 3) as code_switch_row:
+                            with gr.Row(visible=idx < DEFAULT_CODE_SWITCH_SEGMENTS) as code_switch_row:
                                 language_input = gr.Dropdown(
                                     choices=LANGUAGE_CHOICES,
                                     value="English(en)",
@@ -836,15 +905,16 @@ Stage 1 requires the reference voice to be in one of the 30 supported languages,
 
                 with gr.Column(scale=1):
                     audio_output = gr.Audio(label="Generated Audio")
-                    gr.Examples(
-                        examples=[
-                            [EXAMPLE_REF_EN, "Some call me nature, others call me mother nature."],
-                            [EXAMPLE_REF_ZH, "对，这就是我，万人敬仰的太乙真人。"],
-                        ],
-                        inputs=[ref_audio_input, ref_text_input],
-                        label="Example Prompts",
-                        examples_per_page=10,
-                    )
+                    if EXAMPLE_PROMPTS_AVAILABLE:
+                        gr.Examples(
+                            examples=[
+                                [EXAMPLE_REF_EN, "Some call me nature, others call me mother nature."],
+                                [EXAMPLE_REF_ZH, "对，这就是我，万人敬仰的太乙真人。"],
+                            ],
+                            inputs=[ref_audio_input, ref_text_input],
+                            label="Example Prompts",
+                            examples_per_page=10,
+                        )
 
         with gr.Tab(APP_MODE_TRANSLATE_CLONE):
             translate_results_state = gr.State({})
@@ -863,13 +933,13 @@ Stage 1 requires the reference voice to be in one of the 30 supported languages,
                         placeholder="Optional. Leave empty to transcribe with Whisper.",
                     )
                     translate_ref_language_input = gr.Dropdown(
-                        choices=DOMINANT_LANGUAGE_CHOICES,
+                        choices=TRANSLATION_DOMINANT_LANGUAGE_CHOICES,
                         value=DOMINANT_LANG_AUTO,
                         allow_custom_value=True,
                         label="Reference Language",
                     )
                     target_languages_input = gr.Dropdown(
-                        choices=LANGUAGE_CHOICES,
+                        choices=TRANSLATION_LANGUAGE_CHOICES,
                         label="Target Languages",
                         multiselect=True,
                     )
@@ -890,8 +960,12 @@ Stage 1 requires the reference voice to be in one of the 30 supported languages,
                         lines=1,
                     )
                     preview_audio_output = gr.Audio(label="Generated Audio")
-                    gr.Markdown("**Example Prompts**", elem_classes=["plain-markdown"])
-                    translate_english_sample_btn = gr.Button("English Sample", elem_classes=["orange-button"])
+                    if EXAMPLE_PROMPTS_AVAILABLE:
+                        gr.Markdown("**Example Prompts**", elem_classes=["plain-markdown"])
+                        translate_english_sample_btn = gr.Button(
+                            "English Sample",
+                            elem_classes=["orange-button"],
+                        )
     choose_model.change(
         switch_model,
         inputs=[choose_model, ref_text_input],
@@ -933,14 +1007,15 @@ Stage 1 requires the reference voice to be in one of the 30 supported languages,
         inputs=[translate_ref_language_input],
         outputs=[target_languages_input],
     )
-    translate_english_sample_btn.click(
-        load_translate_english_sample,
-        outputs=[
-            translate_ref_audio_input,
-            translate_ref_text_input,
-            translate_ref_language_input,
-        ],
-    )
+    if EXAMPLE_PROMPTS_AVAILABLE:
+        translate_english_sample_btn.click(
+            load_translate_english_sample,
+            outputs=[
+                translate_ref_audio_input,
+                translate_ref_text_input,
+                translate_ref_language_input,
+            ],
+        )
     translate_btn.click(
         translate_targets,
         inputs=[
